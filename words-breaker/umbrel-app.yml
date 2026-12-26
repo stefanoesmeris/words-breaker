@@ -22,14 +22,14 @@ description: >-
   This tool only reveals the seed. It never touches a wallet or moves funds.
   The found seed is private-key material - keep this app on your local network.
 developer: Community
-website: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
+website: https://github.com/stefanoesmeris/words-breaker
 dependencies: []
-repo: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
-support: https://github.com/YOUR_GITHUB_USERNAME/words-breaker/issues
+repo: https://github.com/stefanoesmeris/words-breaker
+support: https://github.com/stefanoesmeris/words-breaker/issues
 port: 3737
 gallery: []
 path: ""
 defaultUsername: ""
 defaultPassword: ""
-submitter: YOUR_NAME
-submission: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
+submitter: Stefano Esmeris
+submission: https://github.com/stefanoesmeris/words-breaker
