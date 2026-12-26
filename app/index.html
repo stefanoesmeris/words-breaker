@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Words Breaker</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2230; --line:#2a3140;
+    --txt:#e6edf3; --dim:#8b949e; --accent:#f7931a; --accent2:#2ea043;
+    --red:#f85149; --mono:'SF Mono',Consolas,'Liberation Mono',monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5}
+  .wrap{max-width:860px;margin:0 auto;padding:24px 18px 60px}
+  h1{font-size:22px;margin:0 0 2px;display:flex;align-items:center;gap:10px}
+  h1 .dot{width:10px;height:10px;border-radius:50%;background:var(--dim)}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 22px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:18px;margin-bottom:16px}
+  label{display:block;font-size:13px;color:var(--dim);margin:0 0 6px;font-weight:600}
+  input[type=text],textarea,input[type=number]{width:100%;background:var(--panel2);
+    border:1px solid var(--line);border-radius:8px;color:var(--txt);padding:10px 12px;
+    font-size:14px;font-family:var(--mono)}
+  textarea{min-height:88px;resize:vertical}
+  .row{display:flex;gap:14px;flex-wrap:wrap}
+  .row>div{flex:1;min-width:150px}
+  .hint{font-size:12px;color:var(--dim);margin-top:6px}
+  .btns{display:flex;gap:10px;margin-top:4px}
+  button{border:0;border-radius:8px;padding:11px 20px;font-size:14px;font-weight:700;
+    cursor:pointer}
+  .start{background:var(--accent);color:#1a1a1a}
+  .stop{background:transparent;color:var(--red);border:1px solid var(--red)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .chk{display:flex;align-items:center;gap:8px;color:var(--dim);font-size:13px;margin-top:10px}
+  .statusline{display:flex;align-items:center;gap:10px;margin-bottom:12px;font-size:14px}
+  .badge{font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;text-transform:uppercase;letter-spacing:.04em}
+  .b-idle{background:#30363d;color:var(--dim)}
+  .b-running{background:#1f6feb33;color:#58a6ff}
+  .b-found{background:#2ea04333;color:#3fb950}
+  .b-exhausted,.b-stopped,.b-done{background:#6e768133;color:var(--dim)}
+  .bar{height:14px;background:var(--panel2);border-radius:7px;overflow:hidden;border:1px solid var(--line)}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#ffb84d);
+    transition:width .5s ease}
+  .metrics{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px;font-size:13px;color:var(--dim)}
+  .metrics b{color:var(--txt);font-family:var(--mono)}
+  .found{background:#0f2a16;border:1px solid var(--accent2);border-radius:10px;padding:16px;margin-top:4px}
+  .found h3{margin:0 0 8px;color:#3fb950}
+  .seed{font-family:var(--mono);font-size:16px;background:#071a0e;border:1px dashed var(--accent2);
+    padding:12px;border-radius:8px;word-spacing:4px;line-height:1.9;user-select:all}
+  .warn{color:#ffd33d;font-size:13px;margin-top:10px}
+  pre.log{background:#0a0d12;border:1px solid var(--line);border-radius:8px;padding:12px;
+    font-family:var(--mono);font-size:12px;color:#9aa4b2;max-height:240px;overflow:auto;white-space:pre-wrap;margin:0}
+  .msg{font-size:13px;margin-top:8px;min-height:18px}
+  .msg.err{color:var(--red)} .msg.ok{color:var(--accent2)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1><span class="dot" id="hdot"></span>Words Breaker</h1>
+  <p class="sub">Recovers a BIP-39 seed that derives to a known Bitcoin address (m/44'/0'/0'/0/0). Runs locally; nothing leaves this machine.</p>
+
+  <div class="card">
+    <label>Target Bitcoin address</label>
+    <input type="text" id="address" placeholder="1KKtnqLdK17ndRRwF8zaKZH6FSkSmTN6fk" spellcheck="false">
+
+    <div style="height:14px"></div>
+    <label>Candidate words (the pool) — separated by spaces or commas</label>
+    <textarea id="pool" placeholder="hazard coyote tortoise mushroom orbit border control path ..." spellcheck="false"></textarea>
+    <div class="hint">The tool picks 12 of these and searches the order of each choice.</div>
+
+    <div style="height:14px"></div>
+    <label>Locked words (--must) — always included, must also be in the pool</label>
+    <input type="text" id="must" placeholder="hazard coyote tortoise" spellcheck="false">
+    <div class="hint">The more you lock (with confidence), the fewer combinations and the faster it runs.</div>
+
+    <div style="height:14px"></div>
+    <div class="row">
+      <div>
+        <label>Threads (0 = all cores)</label>
+        <input type="number" id="threads" min="0" value="0">
+      </div>
+    </div>
+    <label class="chk"><input type="checkbox" id="restart"> Start from zero (ignore saved progress)</label>
+
+    <div style="height:16px"></div>
+    <div class="btns">
+      <button class="start" id="startBtn">Start search</button>
+      <button class="stop" id="stopBtn" disabled>Stop</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card">
+    <div class="statusline">
+      <span>Status:</span><span class="badge b-idle" id="badge">idle</span>
+    </div>
+    <div class="bar"><i id="barfill"></i></div>
+    <div class="metrics">
+      <span>Blocks: <b id="mBlocks">—</b></span>
+      <span>Progress: <b id="mPct">—</b></span>
+      <span>Candidates checked: <b id="mChecked">—</b></span>
+      <span>Combinations: <b id="mCombos">—</b></span>
+    </div>
+
+    <div id="foundBox" style="display:none">
+      <div class="found">
+        <h3>✅ Seed found!</h3>
+        <div class="seed" id="seedText"></div>
+        <div class="warn">⚠️ These 12 words control the funds. Import them into a wallet, move the balance quickly (high fee) to an address YOU own, then delete the FOUND file. Never share them.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>Log</label>
+    <pre class="log" id="log">—</pre>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function post(path, body){
+  const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+  return r.json();
+}
+$('startBtn').onclick = async () => {
+  $('msg').textContent=''; $('msg').className='msg';
+  const cfg = {
+    address:$('address').value, pool:$('pool').value, must:$('must').value,
+    threads:parseInt($('threads').value||'0',10), restart:$('restart').checked
+  };
+  const res = await post('/api/start',cfg);
+  $('msg').textContent = res.message||'';
+  $('msg').className = 'msg '+(res.ok?'ok':'err');
+  refresh();
+};
+$('stopBtn').onclick = async () => { const r=await post('/api/stop'); $('msg').textContent=r.message||''; $('msg').className='msg'; refresh(); };
+
+function fmt(n){ return n===null||n===undefined ? '—' : n; }
+async function refresh(){
+  let s; try{ s=await (await fetch('/api/status')).json(); }catch(e){ return; }
+  const badge=$('badge'); badge.textContent=s.state; badge.className='badge b-'+s.state;
+  $('hdot').style.background = s.state==='running' ? '#58a6ff' : s.state==='found' ? '#3fb950' : '#8b949e';
+  $('startBtn').disabled = s.running;
+  $('stopBtn').disabled = !s.running;
+  $('mBlocks').textContent = (s.blocks_done!=null && s.blocks_total!=null) ? s.blocks_done+'/'+s.blocks_total : '—';
+  $('mPct').textContent = s.percent!=null ? s.percent+'%' : '—';
+  $('mChecked').textContent = fmt(s.checked);
+  $('mCombos').textContent = fmt(s.combinations);
+  $('barfill').style.width = (s.percent!=null ? s.percent : 0)+'%';
+  if(s.found){
+    $('foundBox').style.display='block';
+    const m = s.found.match(/mnemonic \(12 words\):\s*(.+)/);
+    $('seedText').textContent = m ? m[1].trim() : s.found;
+  } else { $('foundBox').style.display='none'; }
+  $('log').textContent = s.log_tail || '—';
+}
+setInterval(refresh, 2000); refresh();
+</script>
+</body>
+</html>

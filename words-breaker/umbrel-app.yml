@@ -1,0 +1,35 @@
+manifestVersion: 1
+id: words-breaker
+category: bitcoin
+name: Words Breaker
+version: "1.0.0"
+tagline: Recover a BIP-39 seed that derives to a known Bitcoin address
+description: >-
+  Words Breaker searches for the 12-word BIP-39 seed phrase that derives to a
+  known legacy Bitcoin address (derivation m/44'/0'/0'/0/0). Give it a target
+  address and a pool of candidate words; it tries the order of each 12-word
+  choice, filtered by the BIP-39 checksum, across all CPU cores.
+
+
+  Useful for word-order / "scrambled seed" puzzles and for recovering your own
+  wallet when you know the words but not their order. Features a web panel to
+  set the pool, lock known words, choose the thread count, and watch block-level
+  progress. Progress is checkpointed automatically, so a run resumes where it
+  left off. When it finds the seed, it is shown in the panel and written to a
+  file in the app's data folder.
+
+
+  This tool only reveals the seed. It never touches a wallet or moves funds.
+  The found seed is private-key material - keep this app on your local network.
+developer: Community
+website: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
+dependencies: []
+repo: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
+support: https://github.com/YOUR_GITHUB_USERNAME/words-breaker/issues
+port: 3737
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: YOUR_NAME
+submission: https://github.com/YOUR_GITHUB_USERNAME/words-breaker
