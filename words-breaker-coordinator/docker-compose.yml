@@ -11,7 +11,7 @@ services:
       PROXY_AUTH_WHITELIST: "/api/*"
 
   web:
-    image: ghcr.io/stefanoesmeris/words-breaker-orch:1.0.1
+    image: ghcr.io/stefanoesmeris/words-breaker-orch:1.0.2
     restart: on-failure
     command: ["python3", "-u", "coordinator.py"]
     volumes:
