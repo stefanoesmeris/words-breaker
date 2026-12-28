@@ -1,0 +1,18 @@
+version: "3.7"
+
+services:
+  app_proxy:
+    environment:
+      APP_HOST: words-breaker-coordinator_web_1
+      APP_PORT: 3800
+      # Let worker nodes reach the job API without an Umbrel login. The seed
+      # never crosses the network (only progress + "solved by node X"), so this
+      # is safe. The dashboard itself ("/") still requires the Umbrel login.
+      PROXY_AUTH_WHITELIST: "/api/*"
+
+  web:
+    image: ghcr.io/stefanoesmeris/words-breaker-orch:1.0.0
+    restart: on-failure
+    command: ["python3", "-u", "coordinator.py"]
+    volumes:
+      - ${APP_DATA_DIR}/data:/data

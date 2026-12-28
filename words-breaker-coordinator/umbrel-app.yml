@@ -1,0 +1,29 @@
+manifestVersion: 1
+id: words-breaker-coordinator
+category: bitcoin
+name: Words Breaker Coordinator
+version: "1.0.0"
+tagline: Distribute a BIP-39 search across many worker nodes
+description: >-
+  The coordinator for Words Breaker. Set one search job (target address +
+  candidate pool + locked words) and it divides the work into block ranges and
+  hands them out to worker nodes, with no overlap. It tracks progress, shows
+  connected nodes, reassigns work from nodes that drop out, and stops everyone
+  when a node finds the seed.
+
+
+  For security the seed never travels the network: the node that finds it keeps
+  it in its own local FOUND file, and the dashboard only shows which node solved
+  it. Run one coordinator, then point as many worker nodes at it as you like.
+developer: Community
+website: https://github.com/stefanoesmeris/words-breaker
+dependencies: []
+repo: https://github.com/stefanoesmeris/words-breaker
+support: https://github.com/stefanoesmeris/words-breaker/issues
+port: 3800
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Stefano Esmeris
+submission: https://github.com/stefanoesmeris/words-breaker
