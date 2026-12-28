@@ -10,7 +10,7 @@ use itertools::Itertools;
 use rayon::prelude::*;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "gpu")]
 mod candidates;
@@ -64,6 +64,45 @@ struct Args {
     /// searches each choice. Each --must word must also be in the word pool.
     #[arg(long = "must")]
     must: Vec<String>,
+
+    /// Distributed mode: print the job's total block count (and layout) as JSON,
+    /// then exit without searching. A coordinator uses this to divide the work.
+    #[arg(long)]
+    info: bool,
+
+    /// Distributed mode: search only global blocks in the half-open range LO:HI
+    /// (e.g. --range 0:500). Used by workers to search a coordinator-assigned
+    /// slice. Progress/checkpoint and the FOUND file still work.
+    #[arg(long)]
+    range: Option<String>,
+
+    /// Remote-node mode: the URL of a coordinator, e.g. http://192.168.1.50:3800.
+    /// The binary then becomes a worker node — it repeatedly claims a block range
+    /// from the coordinator, searches it, and sends keepalives with progress and
+    /// processing rate. Without this flag it runs standalone, exactly as before.
+    #[arg(long, visible_alias = "orchestrator")]
+    coordinator: Option<String>,
+
+    /// Remote-node mode: this node's name on the coordinator dashboard
+    /// (default: the HOSTNAME env var, or node-<pid>).
+    #[arg(long)]
+    worker_id: Option<String>,
+
+    /// Remote-node mode: seconds between keepalives to the coordinator.
+    #[arg(long, default_value_t = 20)]
+    keepalive_secs: u64,
+}
+
+/// Parses a "LO:HI" range string into (lo, hi), clamped to [0, total].
+fn parse_range(s: &str, total: usize) -> anyhow::Result<(usize, usize)> {
+    let (a, b) = s
+        .split_once(':')
+        .with_context(|| format!("--range must be LO:HI, got '{s}'"))?;
+    let lo: usize = a.trim().parse().with_context(|| "range LO not a number")?;
+    let hi: usize = b.trim().parse().with_context(|| "range HI not a number")?;
+    let hi = hi.min(total);
+    let lo = lo.min(hi);
+    Ok((lo, hi))
 }
 
 fn main() -> Result<()> {
@@ -85,6 +124,12 @@ fn main() -> Result<()> {
         {
             anyhow::bail!("--selftest only exists in GPU builds (rebuild with --features gpu)");
         }
+    }
+
+    // Remote-node mode: become a worker subordinate to a coordinator.
+    if let Some(coord) = args.coordinator.clone() {
+        run_remote_node(&args, &coord)?;
+        return Ok(());
     }
 
     let target_address = args
@@ -132,7 +177,7 @@ fn main() -> Result<()> {
     };
     let elapsed = start.elapsed();
 
-    if !found {
+    if !found && !args.info && args.range.is_none() {
         println!(
             "Exhausted all permutations without a match (elapsed: {:?})",
             elapsed
@@ -148,21 +193,36 @@ fn run_cpu_search(
     target_address: &Address<NetworkChecked>,
     language: Language,
 ) -> Result<bool> {
-    let total_cores = num_cpus::get();
-    let num_threads = if args.threads != 0 {
-        args.threads.min(total_cores.max(1))
-    } else if args.reserve > 0 {
-        total_cores.saturating_sub(args.reserve).max(1)
-    } else {
-        total_cores
-    };
-    // build_global can only be called once; ignore an already-initialized pool.
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(num_threads)
-        .build_global();
-    println!("Using CPU with {} threads", num_threads);
+    // --info just prints the job layout as JSON and exits; no threads, no noise.
+    if !args.info {
+        let total_cores = num_cpus::get();
+        let num_threads = if args.threads != 0 {
+            args.threads.min(total_cores.max(1))
+        } else if args.reserve > 0 {
+            total_cores.saturating_sub(args.reserve).max(1)
+        } else {
+            total_cores
+        };
+        // build_global can only be called once; ignore an already-initialized pool.
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global();
+        println!("Using CPU with {} threads", num_threads);
+    }
+    if args.info && !(args.words.len() > 12 || !args.must.is_empty()) {
+        anyhow::bail!("--info and --range require pool mode (more than 12 words, or at least one --must).");
+    }
     if args.words.len() > 12 || !args.must.is_empty() {
-        search_pool(&args.words, &args.must, target_address, language, args.restart)
+        search_pool(
+            &args.words,
+            &args.must,
+            target_address,
+            language,
+            args.restart,
+            args.info,
+            args.range.as_deref(),
+            None,
+        )
     } else {
         search_permutations_parallel(&args.words, target_address, language, args.restart)
     }
@@ -494,12 +554,21 @@ fn search_permutations_parallel(
 /// every `--must` word) and search the order of each choice. Reuses the same
 /// checksum filter, derivation and block-based checkpointing; the saved blocks
 /// now span (combination, permutation-block) pairs.
+/// Live counters a remote-node keepalive thread reads while a search runs.
+struct Telemetry {
+    candidates: AtomicUsize,
+    blocks_done: AtomicUsize,
+}
+
 fn search_pool(
     pool_words: &[String],
     must_words: &[String],
     target: &Address<NetworkChecked>,
     language: Language,
     restart: bool,
+    info: bool,
+    range: Option<&str>,
+    tel: Option<&Telemetry>,
 ) -> Result<bool> {
     let derivation_path: DerivationPath = "m/44'/0'/0'/0/0".parse()?;
     let target_str = target.to_string();
@@ -574,6 +643,22 @@ fn search_pool(
 
     let per_subset: usize = (1..=12).product();
     let total_cands = num_subsets.saturating_mul(per_subset);
+
+    // Distributed: report the job layout as JSON and exit (no search).
+    if info {
+        println!(
+            "{{\"total_blocks\":{},\"num_subsets\":{},\"blocks_per_subset\":{},\"combinations\":{},\"total_candidates\":{}}}",
+            total_global, num_subsets, blocks_per_subset, num_subsets, total_cands
+        );
+        return Ok(false);
+    }
+
+    // Distributed: a worker searches only this slice of the global blocks.
+    let (range_lo, range_hi) = match range {
+        Some(s) => parse_range(s, total_global)?,
+        None => (0, total_global),
+    };
+
     println!(
         "Pool search: {} candidate words, {} locked (--must), choosing {} of {} free.",
         pool.len(),
@@ -586,6 +671,9 @@ fn search_pool(
         format_number(num_subsets),
         format_number(total_cands)
     );
+    if range.is_some() {
+        println!("Searching block range {}:{} of {}.", range_lo, range_hi, total_global);
+    }
 
     // --- Resume / checkpoint ----------------------------------------------
     let fingerprint = pool_fingerprint(&pool, &must, language, &target_str);
@@ -614,8 +702,8 @@ fn search_pool(
             }
         }
     };
-    if done.iter().all(|&x| x) {
-        println!("All blocks have already been searched with no match. Use --restart (or --new) to search again.");
+    if (range_lo..range_hi).all(|i| done[i]) {
+        println!("All assigned blocks have already been searched with no match.");
         return Ok(false);
     }
     save_progress(&progress_path, &fingerprint, &done);
@@ -629,7 +717,7 @@ fn search_pool(
     let found_indices = std::sync::Mutex::new([0u16; 12]);
     let counter = AtomicUsize::new(0);
 
-    (0..total_global).into_par_iter().for_each(|gid| {
+    (range_lo..range_hi).into_par_iter().for_each(|gid| {
         if found.load(Ordering::Relaxed) {
             return;
         }
@@ -655,6 +743,12 @@ fn search_pool(
             cand[RESUME_PREFIX..].copy_from_slice(&perm);
 
             local += 1;
+            if let Some(t) = tel {
+                // finer cadence so the coordinator sees a live rate quickly
+                if local & ((1 << 14) - 1) == 0 {
+                    t.candidates.fetch_add(1 << 14, Ordering::Relaxed);
+                }
+            }
             if local & ((1 << 18) - 1) == 0 {
                 let dc = counter.fetch_add(1 << 18, Ordering::Relaxed) + (1 << 18);
                 println!("Checked {} candidates...", format_number(dc));
@@ -687,10 +781,16 @@ fn search_pool(
             }
         }
         counter.fetch_add(local & ((1 << 18) - 1), Ordering::Relaxed);
+        if let Some(t) = tel {
+            t.candidates.fetch_add(local & ((1 << 14) - 1), Ordering::Relaxed);
+        }
 
         if !aborted && !found.load(Ordering::Relaxed) {
             let mut g = progress.lock().unwrap();
             g[gid] = true;
+            if let Some(t) = tel {
+                t.blocks_done.fetch_add(1, Ordering::Relaxed);
+            }
             let d = blocks_done.fetch_add(1, Ordering::Relaxed) + 1;
             let mut ls = last_save.lock().unwrap();
             if ls.elapsed().as_secs_f32() >= 2.0 || d == total_global {
@@ -926,6 +1026,183 @@ fn recovered_words(known: &[String], phrase: &str) -> Vec<String> {
         }
     }
     recovered
+}
+
+// ---------------------------------------------------------------------------
+// Remote-node (orchestrator worker) mode
+// ---------------------------------------------------------------------------
+
+fn worker_id(args: &Args) -> String {
+    args.worker_id
+        .clone()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("node-{}", std::process::id()))
+}
+
+/// POST a JSON body to `url`, returning the parsed JSON response (or {} on a
+/// non-JSON body). Network errors propagate so the caller can retry.
+fn http_post_json(url: &str, body: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let resp = ureq::post(url)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(30))
+        .send_string(&body.to_string())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let text = resp.into_string()?;
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})))
+}
+
+fn json_str_array(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Run as a worker node subordinate to a coordinator: loop claiming block ranges,
+/// searching them, and sending keepalives with progress and processing rate.
+fn run_remote_node(args: &Args, coord: &str) -> Result<bool> {
+    let coord = coord.trim_end_matches('/').to_string();
+    let wid = worker_id(args);
+    let ka = args.keepalive_secs.max(2);
+    println!("Remote node '{}' -> {}", wid, coord);
+
+    // Configure the rayon pool once (threads / reserve), like standalone mode.
+    let total_cores = num_cpus::get();
+    let n_threads = if args.threads != 0 {
+        args.threads.min(total_cores.max(1))
+    } else if args.reserve > 0 {
+        total_cores.saturating_sub(args.reserve).max(1)
+    } else {
+        total_cores
+    };
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(n_threads).build_global();
+
+    let found_path = progress_file_path().with_file_name("words-breaker-FOUND.txt");
+
+    loop {
+        let claim = match http_post_json(
+            &format!("{coord}/api/claim"),
+            serde_json::json!({ "worker": wid.as_str() }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("claim failed ({e}); retrying in {ka}s");
+                std::thread::sleep(Duration::from_secs(ka));
+                continue;
+            }
+        };
+
+        if claim.get("solved").and_then(|x| x.as_bool()).unwrap_or(false) {
+            println!("Coordinator reports the seed was found by another node. Stopping.");
+            return Ok(true);
+        }
+        let idle = claim.get("no_job").and_then(|x| x.as_bool()).unwrap_or(false)
+            || claim.get("done").and_then(|x| x.as_bool()).unwrap_or(false);
+        if idle {
+            // Keep reporting that we are alive and waiting for work.
+            let _ = http_post_json(
+                &format!("{coord}/api/keepalive"),
+                serde_json::json!({ "worker": wid.as_str(), "state": "idle" }),
+            );
+            std::thread::sleep(Duration::from_secs(ka));
+            continue;
+        }
+
+        let address = claim.get("address").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let pool = json_str_array(&claim["pool"]);
+        let must = json_str_array(&claim["must"]);
+        let lo = claim.get("lo").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let hi = claim.get("hi").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+        let job_id = claim.get("job_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+
+        let addr = match address.parse::<Address<NetworkUnchecked>>() {
+            Ok(a) => match a.require_network(Network::Bitcoin) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("coordinator address not mainnet ({e}); waiting");
+                    std::thread::sleep(Duration::from_secs(ka));
+                    continue;
+                }
+            },
+            Err(e) => {
+                eprintln!("bad address from coordinator ({e}); waiting");
+                std::thread::sleep(Duration::from_secs(ka));
+                continue;
+            }
+        };
+
+        let _ = std::fs::remove_file(&found_path); // clear any stale result
+        println!("claimed blocks {lo}:{hi}");
+
+        let tel = Telemetry {
+            candidates: AtomicUsize::new(0),
+            blocks_done: AtomicUsize::new(0),
+        };
+        let range_blocks = hi.saturating_sub(lo);
+        let range_str = format!("{lo}:{hi}");
+        let mut search_ok = true;
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let start = Instant::now();
+                loop {
+                    // wake up to check `stop` twice a second, send a keepalive every `ka` seconds
+                    for _ in 0..(ka * 2) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    let c = tel.candidates.load(Ordering::Relaxed);
+                    let secs = start.elapsed().as_secs_f64().max(0.001);
+                    let rate = (c as f64 / secs) as u64;
+                    let bd = tel.blocks_done.load(Ordering::Relaxed);
+                    let _ = http_post_json(
+                        &format!("{coord}/api/keepalive"),
+                        serde_json::json!({
+                            "worker": wid.as_str(), "state": "working",
+                            "lo": lo, "hi": hi, "blocks_done": bd,
+                            "range_blocks": range_blocks, "rate": rate, "candidates": c,
+                        }),
+                    );
+                }
+            });
+
+            if let Err(e) = search_pool(
+                &pool, &must, &addr, Language::English, false, false, Some(&range_str), Some(&tel),
+            ) {
+                eprintln!("search failed on range {range_str}: {e}");
+                search_ok = false;
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
+        if !search_ok {
+            // Don't mark the chunk done; the coordinator's lease will reassign it.
+            std::thread::sleep(Duration::from_secs(ka));
+            continue;
+        }
+
+        let found = found_path.exists();
+        let _ = http_post_json(
+            &format!("{coord}/api/report"),
+            serde_json::json!({
+                "worker": wid.as_str(), "job_id": job_id,
+                "lo": lo, "hi": hi, "found": found,
+            }),
+        );
+        if found {
+            println!(
+                "THIS NODE FOUND THE SEED (saved locally in {}):",
+                found_path.display()
+            );
+            if let Ok(t) = std::fs::read_to_string(&found_path) {
+                println!("{t}");
+            }
+            return Ok(true);
+        }
+    }
 }
 
 #[cfg(test)]

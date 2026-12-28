@@ -37,24 +37,60 @@ LOG_FILE = WORKDIR / "run.log"
 WORD_RE = re.compile(r"^[a-z]{3,8}$")
 ADDR_RE = re.compile(r"^[a-zA-Z0-9]{25,90}$")
 
+URL_RE = re.compile(r"^https?://[A-Za-z0-9._-]+(:\d+)?$")
+WID_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+
 _lock = threading.Lock()
 _proc = None  # type: subprocess.Popen | None
+_mode = "standalone"
 
 
 def _split_words(s):
     return [w.strip().lower() for w in re.split(r"[\s,]+", s or "") if w.strip()]
 
 
+def _spawn(cmd):
+    try:
+        FOUND_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    logf = open(LOG_FILE, "w")
+    logf.write("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n\n")
+    logf.flush()
+    return subprocess.Popen(
+        cmd, cwd=str(WORKDIR), stdout=logf, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
 def start_search(cfg):
-    global _proc
+    global _proc, _mode
     with _lock:
         if _proc is not None and _proc.poll() is None:
-            return False, "A search is already running. Stop it first."
+            return False, "Already running. Stop it first."
 
+        mode = cfg.get("mode") or "standalone"
+        threads = int(cfg.get("threads") or 0)
+
+        if mode == "worker":
+            # Join a coordinator fleet: run the engine in remote-node mode.
+            url = (cfg.get("coordinator") or "").strip().rstrip("/")
+            if not URL_RE.match(url):
+                return False, "Invalid coordinator URL (expected http://host:port)."
+            wid = (cfg.get("worker_id") or "").strip() or "umbrel-node"
+            if not WID_RE.match(wid):
+                return False, "Invalid worker id (letters, digits, . _ - only)."
+            cmd = [BIN, "--coordinator", url, "--worker-id", wid, "--cpu"]
+            if threads > 0:
+                cmd += ["-t", str(threads)]
+            _proc = _spawn(cmd)
+            _mode = "worker"
+            return True, f"joined coordinator at {url}"
+
+        # Standalone search.
         address = (cfg.get("address") or "").strip()
         if not ADDR_RE.match(address):
             return False, "Invalid Bitcoin address."
-
         pool = _split_words(cfg.get("pool"))
         must = _split_words(cfg.get("must"))
         for w in pool + must:
@@ -65,10 +101,7 @@ def start_search(cfg):
         for w in must:
             if w not in pool:
                 return False, f"--must word '{w}' must also be in the pool."
-
-        threads = int(cfg.get("threads") or 0)
         restart = bool(cfg.get("restart"))
-
         cmd = [BIN, address] + pool
         for w in must:
             cmd += ["--must", w]
@@ -77,20 +110,8 @@ def start_search(cfg):
             cmd += ["-t", str(threads)]
         if restart:
             cmd += ["--restart"]
-
-        # Clear a stale result from a previous search so the panel starts clean.
-        try:
-            FOUND_FILE.unlink()
-        except FileNotFoundError:
-            pass
-
-        logf = open(LOG_FILE, "w")
-        logf.write("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n\n")
-        logf.flush()
-        _proc = subprocess.Popen(
-            cmd, cwd=str(WORKDIR), stdout=logf, stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        _proc = _spawn(cmd)
+        _mode = "standalone"
         return True, "started"
 
 
@@ -110,6 +131,7 @@ def read_status():
     with _lock:
         running = _proc is not None and _proc.poll() is None
         returncode = None if _proc is None else _proc.poll()
+        mode = _mode
 
     log = LOG_FILE.read_text(errors="replace") if LOG_FILE.exists() else ""
 
@@ -138,22 +160,43 @@ def read_status():
     if FOUND_FILE.exists():
         found = FOUND_FILE.read_text(errors="replace")
 
-    if found:
-        state = "found"
-    elif running:
-        state = "running"
-    elif _proc is None:
-        state = "idle"
-    elif "No matching" in log:
-        state = "exhausted"
-    elif returncode not in (None, 0):
-        state = "stopped"
+    # Worker-mode extras.
+    worker_range = None
+    for m in re.finditer(r"claimed blocks (\d+:\d+)", log):
+        worker_range = m.group(1)
+    solved_elsewhere = "reports the seed was found" in log
+
+    if mode == "worker":
+        if found:
+            state = "found"
+        elif solved_elsewhere:
+            state = "solved_elsewhere"
+        elif running:
+            state = "working" if worker_range else "connecting"
+        elif _proc is None:
+            state = "idle"
+        elif returncode not in (None, 0):
+            state = "stopped"
+        else:
+            state = "done"
     else:
-        state = "done"
+        if found:
+            state = "found"
+        elif running:
+            state = "running"
+        elif _proc is None:
+            state = "idle"
+        elif "No matching" in log:
+            state = "exhausted"
+        elif returncode not in (None, 0):
+            state = "stopped"
+        else:
+            state = "done"
 
     tail = "\n".join(log.splitlines()[-40:])
     return {
         "state": state,
+        "mode": mode,
         "running": running,
         "blocks_done": blocks_done,
         "blocks_total": blocks_total,
@@ -161,6 +204,7 @@ def read_status():
         "checked": checked,
         "combinations": combos,
         "found": found,
+        "worker_range": worker_range,
         "log_tail": tail,
     }
 

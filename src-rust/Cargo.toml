@@ -17,6 +17,9 @@ rayon = "1.10"
 num_cpus = "1.16"
 cust = { version = "0.3", optional = true }
 hex = "0.4"
+# Remote-node (orchestrator) mode: tiny HTTP client (http only, no TLS) + JSON.
+ureq = { version = "2", default-features = false }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

@@ -54,6 +54,12 @@
     font-family:var(--mono);font-size:12px;color:#9aa4b2;max-height:240px;overflow:auto;white-space:pre-wrap;margin:0}
   .msg{font-size:13px;margin-top:8px;min-height:18px}
   .msg.err{color:var(--red)} .msg.ok{color:var(--accent2)}
+  .modetabs{display:flex;gap:6px;margin-bottom:16px}
+  .mtab{flex:1;background:var(--panel2);color:var(--dim);border:1px solid var(--line);border-radius:8px;padding:9px;font-size:13px;font-weight:700}
+  .mtab.active{background:var(--accent);color:#1a1a1a;border-color:var(--accent)}
+  .b-working{background:#1f6feb33;color:#58a6ff}
+  .b-connecting{background:#6e768133;color:var(--dim)}
+  .b-solved_elsewhere{background:#2ea04333;color:#3fb950}
 </style>
 </head>
 <body>
@@ -62,18 +68,32 @@
   <p class="sub">Recovers a BIP-39 seed that derives to a known Bitcoin address (m/44'/0'/0'/0/0). Runs locally; nothing leaves this machine.</p>
 
   <div class="card">
-    <label>Target Bitcoin address</label>
-    <input type="text" id="address" placeholder="1KKtnqLdK17ndRRwF8zaKZH6FSkSmTN6fk" spellcheck="false">
+    <div class="modetabs">
+      <button class="mtab active" id="tabStandalone" type="button">Standalone search</button>
+      <button class="mtab" id="tabWorker" type="button">Join a fleet (worker)</button>
+    </div>
 
-    <div style="height:14px"></div>
-    <label>Candidate words (the pool) — separated by spaces or commas</label>
-    <textarea id="pool" placeholder="hazard coyote tortoise mushroom orbit border control path ..." spellcheck="false"></textarea>
-    <div class="hint">The tool picks 12 of these and searches the order of each choice.</div>
+    <div id="standaloneFields">
+      <label>Target Bitcoin address</label>
+      <input type="text" id="address" placeholder="1KKtnqLdK17ndRRwF8zaKZH6FSkSmTN6fk" spellcheck="false">
+      <div style="height:14px"></div>
+      <label>Candidate words (the pool) — separated by spaces or commas</label>
+      <textarea id="pool" placeholder="hazard coyote tortoise mushroom orbit border control path ..." spellcheck="false"></textarea>
+      <div class="hint">The tool picks 12 of these and searches the order of each choice.</div>
+      <div style="height:14px"></div>
+      <label>Locked words (--must) — always included, must also be in the pool</label>
+      <input type="text" id="must" placeholder="hazard coyote tortoise" spellcheck="false">
+      <div class="hint">The more you lock (with confidence), the fewer combinations and the faster it runs.</div>
+    </div>
 
-    <div style="height:14px"></div>
-    <label>Locked words (--must) — always included, must also be in the pool</label>
-    <input type="text" id="must" placeholder="hazard coyote tortoise" spellcheck="false">
-    <div class="hint">The more you lock (with confidence), the fewer combinations and the faster it runs.</div>
+    <div id="workerFields" style="display:none">
+      <label>Coordinator URL</label>
+      <input type="text" id="coordinator" placeholder="http://192.168.1.50:3800" spellcheck="false">
+      <div class="hint">This machine joins that coordinator as a worker and searches the block ranges it hands out. Set the job on the coordinator's dashboard.</div>
+      <div style="height:14px"></div>
+      <label>Node name</label>
+      <input type="text" id="workerId" placeholder="umbrel-node" spellcheck="false">
+    </div>
 
     <div style="height:14px"></div>
     <div class="row">
@@ -98,10 +118,11 @@
     </div>
     <div class="bar"><i id="barfill"></i></div>
     <div class="metrics">
-      <span>Blocks: <b id="mBlocks">—</b></span>
-      <span>Progress: <b id="mPct">—</b></span>
-      <span>Candidates checked: <b id="mChecked">—</b></span>
-      <span>Combinations: <b id="mCombos">—</b></span>
+      <span class="smetric">Blocks: <b id="mBlocks">—</b></span>
+      <span class="smetric">Progress: <b id="mPct">—</b></span>
+      <span class="smetric">Candidates checked: <b id="mChecked">—</b></span>
+      <span class="smetric">Combinations: <b id="mCombos">—</b></span>
+      <span id="mRangeWrap" style="display:none">Current range: <b id="mRange">—</b></span>
     </div>
 
     <div id="foundBox" style="display:none">
@@ -125,12 +146,27 @@ async function post(path, body){
   const r = await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
   return r.json();
 }
+let mode = 'standalone';
+function setMode(m){
+  mode = m;
+  $('tabStandalone').classList.toggle('active', m==='standalone');
+  $('tabWorker').classList.toggle('active', m==='worker');
+  $('standaloneFields').style.display = m==='standalone' ? 'block' : 'none';
+  $('workerFields').style.display = m==='worker' ? 'block' : 'none';
+  $('startBtn').textContent = m==='worker' ? 'Join fleet' : 'Start search';
+}
+$('tabStandalone').onclick = ()=>setMode('standalone');
+$('tabWorker').onclick = ()=>setMode('worker');
+
 $('startBtn').onclick = async () => {
   $('msg').textContent=''; $('msg').className='msg';
-  const cfg = {
-    address:$('address').value, pool:$('pool').value, must:$('must').value,
-    threads:parseInt($('threads').value||'0',10), restart:$('restart').checked
-  };
+  const cfg = { mode, threads:parseInt($('threads').value||'0',10) };
+  if(mode==='worker'){
+    cfg.coordinator = $('coordinator').value;
+    cfg.worker_id = $('workerId').value;
+  } else {
+    cfg.address=$('address').value; cfg.pool=$('pool').value; cfg.must=$('must').value; cfg.restart=$('restart').checked;
+  }
   const res = await post('/api/start',cfg);
   $('msg').textContent = res.message||'';
   $('msg').className = 'msg '+(res.ok?'ok':'err');
@@ -142,14 +178,22 @@ function fmt(n){ return n===null||n===undefined ? '—' : n; }
 async function refresh(){
   let s; try{ s=await (await fetch('/api/status')).json(); }catch(e){ return; }
   const badge=$('badge'); badge.textContent=s.state; badge.className='badge b-'+s.state;
-  $('hdot').style.background = s.state==='running' ? '#58a6ff' : s.state==='found' ? '#3fb950' : '#8b949e';
+  $('hdot').style.background = (s.state==='running'||s.state==='working') ? '#58a6ff' : (s.state==='found'||s.state==='solved_elsewhere') ? '#3fb950' : '#8b949e';
   $('startBtn').disabled = s.running;
   $('stopBtn').disabled = !s.running;
-  $('mBlocks').textContent = (s.blocks_done!=null && s.blocks_total!=null) ? s.blocks_done+'/'+s.blocks_total : '—';
-  $('mPct').textContent = s.percent!=null ? s.percent+'%' : '—';
-  $('mChecked').textContent = fmt(s.checked);
-  $('mCombos').textContent = fmt(s.combinations);
-  $('barfill').style.width = (s.percent!=null ? s.percent : 0)+'%';
+  const worker = s.mode==='worker';
+  document.querySelectorAll('.smetric').forEach(e=>e.style.display = worker ? 'none' : '');
+  $('mRangeWrap').style.display = worker ? '' : 'none';
+  if(worker){
+    $('mRange').textContent = s.worker_range || 'waiting for work…';
+    $('barfill').style.width = (s.state==='working'||s.state==='found') ? '100%' : '0%';
+  } else {
+    $('mBlocks').textContent = (s.blocks_done!=null && s.blocks_total!=null) ? s.blocks_done+'/'+s.blocks_total : '—';
+    $('mPct').textContent = s.percent!=null ? s.percent+'%' : '—';
+    $('mChecked').textContent = fmt(s.checked);
+    $('mCombos').textContent = fmt(s.combinations);
+    $('barfill').style.width = (s.percent!=null ? s.percent : 0)+'%';
+  }
   if(s.found){
     $('foundBox').style.display='block';
     const m = s.found.match(/mnemonic \(12 words\):\s*(.+)/);
@@ -157,6 +201,7 @@ async function refresh(){
   } else { $('foundBox').style.display='none'; }
   $('log').textContent = s.log_tail || '—';
 }
+setMode('standalone');
 setInterval(refresh, 2000); refresh();
 </script>
 </body>
