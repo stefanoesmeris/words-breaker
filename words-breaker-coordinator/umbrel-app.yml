@@ -2,7 +2,7 @@ manifestVersion: 1
 id: words-breaker-coordinator
 category: bitcoin
 name: Words Breaker Coordinator
-version: "1.0.0"
+version: "1.0.1"
 tagline: Distribute a BIP-39 search across many worker nodes
 description: >-
   The coordinator for Words Breaker. Set one search job (target address +
