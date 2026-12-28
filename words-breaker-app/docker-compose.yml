@@ -8,8 +8,8 @@ services:
 
   web:
     # Build and push this image to your own registry, then put its name here.
-    # Example: ghcr.io/stefanoesmeris/words-breaker:1.0.0
-    image: ghcr.io/stefanoesmeris/words-breaker:1.0.0
+    # Example: ghcr.io/stefanoesmeris/words-breaker:1.1.0
+    image: ghcr.io/stefanoesmeris/words-breaker:1.1.0
     restart: on-failure
     stop_grace_period: 1m
     volumes:

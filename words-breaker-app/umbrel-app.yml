@@ -2,7 +2,7 @@ manifestVersion: 1
 id: words-breaker-app
 category: bitcoin
 name: Words Breaker
-version: "1.0.0"
+version: "1.1.0"
 tagline: Recover a BIP-39 seed that derives to a known Bitcoin address
 description: >-
   Words Breaker searches for the 12-word BIP-39 seed phrase that derives to a
